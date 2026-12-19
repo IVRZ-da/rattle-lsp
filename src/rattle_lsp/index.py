@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
+from . import scopes
 from . import symbols as sym
 from .parser import parse_bytes
 from .symbols import Definition
@@ -43,6 +44,8 @@ class WorkspaceIndex:
         self.defs_by_name: Dict[str, List[Definition]] = {}
         self._scanned = False
         self._scan_attempted = False
+        # path -> ((mtime_ns, size), Document, tree) for files read from disk
+        self._disk_cache: Dict[str, Tuple[Tuple[int, int], Document, Any]] = {}
 
     # -- roots / scanning --------------------------------------------------
     def set_roots(self, roots: Iterable[str]) -> None:
@@ -79,12 +82,41 @@ class WorkspaceIndex:
                         return
                     self._index_path_from_disk(path)
 
-    def _index_path_from_disk(self, path: str) -> None:
+    def _disk_document_and_tree(
+        self, path: str
+    ) -> Optional[Tuple[Document, Any]]:
+        """Cached Document + tree for a file on disk, invalidated by mtime/size."""
+        try:
+            stat = os.stat(path)
+        except OSError:
+            self._disk_cache.pop(path, None)
+            return None
+        signature = (stat.st_mtime_ns, stat.st_size)
+        cached = self._disk_cache.get(path)
+        if cached is not None and cached[0] == signature:
+            return cached[1], cached[2]
         try:
             text = Path(path).read_text(encoding="utf-8", errors="replace")
         except OSError:
+            self._disk_cache.pop(path, None)
+            return None
+        document = Document(text, path)
+        tree = parse_bytes(document.source_bytes)
+        self._disk_cache[path] = (signature, document, tree)
+        return document, tree
+
+    def _index_path_from_disk(self, path: str) -> None:
+        pair = self._disk_document_and_tree(path)
+        if pair is None:
             return
-        self.index_text(path, text, store_only_defs=True)
+        document, tree = pair
+        self.index_text(
+            path,
+            document.text,
+            store_only_defs=True,
+            document=document,
+            tree=tree,
+        )
 
     # -- indexing ----------------------------------------------------------
     def index_text(
@@ -98,6 +130,9 @@ class WorkspaceIndex:
     ) -> Tuple[Document, Any]:
         document = document or Document(text, path)
         tree = tree or parse_bytes(document.source_bytes)
+        if not store_only_defs:
+            # An edited/open document supersedes whatever was cached from disk.
+            self._disk_cache.pop(path, None)
         top, flat = sym.extract_definitions(document, tree.root_node)
         self._drop_file_definitions(path)
         self.file_roots[path] = top
@@ -121,19 +156,31 @@ class WorkspaceIndex:
     def open_document(self, path: str, text: str) -> Tuple[Document, Any]:
         return self.index_text(path, text)
 
+    def invalidate_path(self, path: str, *, deleted: bool = False) -> None:
+        """Re-read a watched file from disk (or drop it when deleted)."""
+        self._disk_cache.pop(path, None)
+        if deleted:
+            self._drop_file_definitions(path)
+            self.file_defs.pop(path, None)
+            self.file_roots.pop(path, None)
+            self.docs.pop(path, None)
+            self.trees.pop(path, None)
+            return
+        if path in self.docs:
+            # Open documents are owned by the editor (didChange).
+            return
+        if path in self.file_defs:
+            self._index_path_from_disk(path)
+
     def close_document(self, path: str) -> None:
         self.docs.pop(path, None)
         self.trees.pop(path, None)
+        self._disk_cache.pop(path, None)
 
     def document_and_tree(self, path: str) -> Optional[Tuple[Document, Any]]:
         if path in self.docs:
             return self.docs[path], self.trees[path]
-        try:
-            text = Path(path).read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            return None
-        document = Document(text, path)
-        return document, parse_bytes(document.source_bytes)
+        return self._disk_document_and_tree(path)
 
     # -- lookups -----------------------------------------------------------
     def definitions_for(self, name: str, current_file: str = "") -> List[Definition]:
@@ -192,7 +239,24 @@ class WorkspaceIndex:
                 continue
             document, tree = pair
             root = tree.root_node
+            local_bindings = scopes.collect_local_bindings(
+                root, document.source_bytes
+            )
+            local_decl_nodes = {
+                (node.start_byte, node.end_byte)
+                for b in local_bindings
+                for node in (b.nodes or ((b.node,) if b.node is not None else ()))
+                if node is not None
+            }
             for node in sym.identifier_nodes(root, document.source_bytes, name_bytes):
+                key_bytes = (node.start_byte, node.end_byte)
+                if key_bytes in local_decl_nodes:
+                    continue
+                if node.type in scopes.IDENTIFIER_TYPES and scopes.resolve_binding(
+                    local_bindings, name, node.start_byte
+                ) is not None:
+                    # Reference to a shadowing local binding, not the item.
+                    continue
                 rng = document.range_from_bytes(node.start_byte, node.end_byte)
                 key = (
                     path,

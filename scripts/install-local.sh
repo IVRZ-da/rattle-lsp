@@ -48,9 +48,8 @@ if [ -z "$RATTLE_WHEEL" ] || [ ! -f "$RATTLE_WHEEL" ]; then
 fi
 
 if [ -z "$LSP_WHEEL" ]; then
-    for cand in "$ROOT"/dist/rattle_lsp-*.whl; do
-        [ -f "$cand" ] && LSP_WHEEL="$cand"
-    done
+    latest="$(ls -1 "$ROOT"/dist/rattle_lsp-*.whl 2>/dev/null | sort -V | tail -n 1 || true)"
+    [ -n "$latest" ] && LSP_WHEEL="$latest"
 fi
 
 "${PIP[@]}" "tree-sitter==$TS_VERSION" "$RATTLE_WHEEL"

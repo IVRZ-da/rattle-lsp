@@ -93,7 +93,8 @@ def test_cli_version():
         timeout=30,
     )
     assert result.returncode == 0
-    assert result.stdout.strip() == "0.1.0"
+    expected = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
+    assert result.stdout.strip() == expected
 
 
 def test_lsp_end_to_end(tmp_path):

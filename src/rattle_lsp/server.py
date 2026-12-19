@@ -5,14 +5,17 @@ from __future__ import annotations
 import logging
 import sys
 from pathlib import Path
-from typing import Any, BinaryIO, Dict, List, Optional
+from typing import Any, BinaryIO, Dict, List, Optional, Tuple
 from urllib.parse import unquote, urlparse
 
 from . import __version__
 from . import symbols as sym
 from .diagnostics import collect_syntax_diagnostics
 from .index import WorkspaceIndex
+from .parser import parse_bytes
 from .protocol import (
+    ERROR_INVALID_REQUEST,
+    ERROR_REQUEST_CANCELLED,
     ProtocolError,
     RpcError,
     make_error,
@@ -53,6 +56,9 @@ class Server:
         self.shutdown_requested = False
         self.exit_requested = False
         self._out = out_stream
+        self._semantic_results: Dict[str, Tuple[str, List[int]]] = {}
+        self._semantic_seq = 0
+        self._cancelled_ids: Dict[Any, None] = {}
 
     # -- helpers -----------------------------------------------------------
     @staticmethod
@@ -112,10 +118,27 @@ class Server:
         if msg_id is None:
             self._handle_notification(method, params)
             return None
+        if msg_id in self._cancelled_ids:
+            self._cancelled_ids.pop(msg_id, None)
+            return make_error(msg_id, ERROR_REQUEST_CANCELLED, "RequestCancelled")
+        if self.shutdown_requested:
+            return make_error(msg_id, ERROR_INVALID_REQUEST, "Server is shutting down")
         return self._handle_request(msg_id, method, params)
 
     def _handle_notification(self, method: str, params: Dict[str, Any]) -> None:
         try:
+            if method == "$/cancelRequest":
+                cancel_id = params.get("id")
+                if cancel_id is not None:
+                    self._cancelled_ids[cancel_id] = None
+                    while len(self._cancelled_ids) > 256:
+                        self._cancelled_ids.pop(next(iter(self._cancelled_ids)))
+                return
+            if method == "exit":
+                self.exit_requested = True
+                return
+            if self.shutdown_requested:
+                return  # ignore notifications after shutdown (except exit)
             if method == "textDocument/didOpen":
                 item = params.get("textDocument") or {}
                 uri = item.get("uri") or ""
@@ -137,11 +160,37 @@ class Server:
                 uri = item.get("uri") or ""
                 path = self.uri_to_path(uri)
                 if path:
-                    text = self._apply_changes(path, params.get("contentChanges") or [])
-                    document, tree = self.index.open_document(path, text)
+                    text, edited_tree = self._apply_changes(
+                        path, params.get("contentChanges") or []
+                    )
+                    document = Document(text, path)
+                    tree = parse_bytes(
+                        document.source_bytes, old_tree=edited_tree
+                    )
+                    self.index.index_text(
+                        path, text, document=document, tree=tree
+                    )
                     self._publish_diagnostics(
                         uri, collect_syntax_diagnostics(document, tree.root_node)
                     )
+            elif method == "textDocument/didSave":
+                item = params.get("textDocument") or {}
+                uri = item.get("uri") or ""
+                path = self.uri_to_path(uri)
+                if path:
+                    text = params.get("text")
+                    if text is None:
+                        pair = self.index.document_and_tree(path)
+                        text = pair[0].text if pair is not None else None
+                    if text is not None:
+                        self.index.index_text(path, text)
+            elif method == "workspace/didChangeWatchedFiles":
+                for change in params.get("changes") or []:
+                    path = self.uri_to_path((change or {}).get("uri") or "")
+                    if not path:
+                        continue
+                    file_type = (change or {}).get("type")
+                    self.index.invalidate_path(path, deleted=file_type == 3)
             elif method == "textDocument/didClose":
                 item = params.get("textDocument") or {}
                 uri = item.get("uri") or ""
@@ -149,15 +198,21 @@ class Server:
                 if path:
                     self.index.close_document(path)
                 self._publish_diagnostics(uri, [])
-            elif method == "exit":
-                self.exit_requested = True
-            # initialized, didSave, $/..., workspace/didChangeConfiguration: ignore
+            # initialized, $/setTrace, workspace/didChangeConfiguration: ignore
         except Exception as exc:  # noqa: BLE001 - notifications must never crash
             logger.warning("notification %s failed: %s", method, exc)
 
-    def _apply_changes(self, path: str, changes: List[Dict[str, Any]]) -> str:
+    def _apply_changes(
+        self, path: str, changes: List[Dict[str, Any]]
+    ) -> Tuple[str, Any]:
+        """Apply contentChanges in order; returns (text, edited old tree or None).
+
+        Range changes are mirrored into ``tree.edit(...)`` so tree-sitter can
+        reparse incrementally.  A full-text change disables that reuse.
+        """
         pair = self.index.document_and_tree(path)
         text = pair[0].text if pair else ""
+        tree = pair[1] if pair else None
         for change in changes:
             if "range" in change and change["range"]:
                 document = Document(text, path)
@@ -168,12 +223,44 @@ class Server:
                 end = document.position_to_byte(
                     rng["end"]["line"], rng["end"]["character"]
                 )
+                insert = change.get("text") or ""
+                if tree is not None:
+                    insert_bytes = insert.encode("utf-8")
+                    start_point = self._byte_point(document, start)
+                    old_end_point = self._byte_point(document, end)
+                    parts = insert.split("\n")
+                    if len(parts) > 1:
+                        new_end_point = (
+                            start_point[0] + len(parts) - 1,
+                            len(parts[-1].encode("utf-8")),
+                        )
+                    else:
+                        new_end_point = (
+                            start_point[0],
+                            start_point[1] + len(insert_bytes),
+                        )
+                    tree.edit(
+                        start,
+                        end,
+                        start + len(insert_bytes),
+                        start_point,
+                        old_end_point,
+                        new_end_point,
+                    )
                 chars_start = len(document.source_bytes[:start].decode("utf-8", "replace"))
                 chars_end = len(document.source_bytes[:end].decode("utf-8", "replace"))
-                text = text[:chars_start] + (change.get("text") or "") + text[chars_end:]
+                text = text[:chars_start] + insert + text[chars_end:]
             else:
                 text = change.get("text") or ""
-        return text
+                tree = None
+        return text, tree
+
+    @staticmethod
+    def _byte_point(document: Document, byte_offset: int) -> Tuple[int, int]:
+        """tree-sitter Point (row, byte column) for a byte offset."""
+        line = document.byte_to_position(byte_offset)["line"]
+        column = max(0, byte_offset - document.line_byte_start(line))
+        return line, column
 
     def _handle_request(
         self, msg_id: Any, method: str, params: Dict[str, Any]
@@ -209,16 +296,27 @@ class Server:
                 "positionEncoding": "utf-16",
                 "textDocumentSync": {
                     "openClose": True,
-                    "change": 1,  # Full
+                    "change": 2,  # Incremental
                     "save": {"includeText": False},
                 },
                 "documentSymbolProvider": True,
                 "workspaceSymbolProvider": True,
                 "definitionProvider": True,
+                "typeDefinitionProvider": True,
+                "implementationProvider": True,
                 "referencesProvider": True,
+                "documentLinkProvider": {"resolveProvider": False},
+                "inlayHintProvider": True,
                 "documentHighlightProvider": True,
                 "hoverProvider": True,
+                "signatureHelpProvider": {
+                    "triggerCharacters": ["(", ","],
+                },
                 "renameProvider": {"prepareProvider": True},
+                "codeActionProvider": {
+                    "codeActionKinds": ["quickfix", "refactor.rewrite"],
+                    "resolveProvider": False,
+                },
                 "completionProvider": {
                     "triggerCharacters": ["."],
                     "resolveProvider": False,
@@ -230,7 +328,8 @@ class Server:
                         "tokenTypes": TOKEN_TYPES,
                         "tokenModifiers": TOKEN_MODIFIERS,
                     },
-                    "full": True,
+                    "full": {"delta": True},
+                    "range": True,
                 },
                 "diagnosticProvider": {
                     "interFileDependencies": False,
@@ -311,10 +410,50 @@ class Server:
 
         return features.selection_range(self, params)
 
+    def _req_implementation(self, params: Dict[str, Any]) -> Any:
+        from . import features
+
+        return features.implementation(self, params)
+
+    def _req_type_definition(self, params: Dict[str, Any]) -> Any:
+        from . import features
+
+        return features.type_definition(self, params)
+
+    def _req_document_link(self, params: Dict[str, Any]) -> Any:
+        from . import features
+
+        return features.document_link(self, params)
+
+    def _req_inlay_hint(self, params: Dict[str, Any]) -> Any:
+        from . import features
+
+        return features.inlay_hint(self, params)
+
+    def _req_code_action(self, params: Dict[str, Any]) -> Any:
+        from . import features
+
+        return features.code_action(self, params)
+
+    def _req_signature_help(self, params: Dict[str, Any]) -> Any:
+        from . import features
+
+        return features.signature_help(self, params)
+
     def _req_semantic_tokens(self, params: Dict[str, Any]) -> Any:
         from . import features
 
         return features.semantic_tokens(self, params)
+
+    def _req_semantic_tokens_delta(self, params: Dict[str, Any]) -> Any:
+        from . import features
+
+        return features.semantic_tokens_delta(self, params)
+
+    def _req_semantic_tokens_range(self, params: Dict[str, Any]) -> Any:
+        from . import features
+
+        return features.semantic_tokens_range(self, params)
 
     _REQUESTS = {
         "initialize": _req_initialize,
@@ -323,15 +462,23 @@ class Server:
         "workspace/symbol": _req_workspace_symbol,
         "textDocument/diagnostic": _req_diagnostic,
         "textDocument/definition": _req_definition,
+        "textDocument/typeDefinition": _req_type_definition,
+        "textDocument/implementation": _req_implementation,
+        "textDocument/documentLink": _req_document_link,
+        "textDocument/inlayHint": _req_inlay_hint,
         "textDocument/references": _req_references,
         "textDocument/documentHighlight": _req_document_highlight,
         "textDocument/hover": _req_hover,
+        "textDocument/signatureHelp": _req_signature_help,
         "textDocument/prepareRename": _req_prepare_rename,
         "textDocument/rename": _req_rename,
+        "textDocument/codeAction": _req_code_action,
         "textDocument/completion": _req_completion,
         "textDocument/foldingRange": _req_folding_range,
         "textDocument/selectionRange": _req_selection_range,
         "textDocument/semanticTokens/full": _req_semantic_tokens,
+        "textDocument/semanticTokens/full/delta": _req_semantic_tokens_delta,
+        "textDocument/semanticTokens/range": _req_semantic_tokens_range,
     }
 
 
@@ -353,4 +500,4 @@ def serve_stdio() -> int:
             write_message(out_stream, response)
         if server.exit_requested:
             break
-    return 0 if server.shutdown_requested else 0
+    return 0 if server.shutdown_requested else 1

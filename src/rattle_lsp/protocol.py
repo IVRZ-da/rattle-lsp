@@ -6,6 +6,14 @@ import json
 from typing import Any, BinaryIO, Dict, Optional
 
 
+ERROR_INVALID_REQUEST = -32600
+ERROR_METHOD_NOT_FOUND = -32601
+ERROR_INVALID_PARAMS = -32602
+ERROR_INTERNAL_ERROR = -32603
+ERROR_SERVER_NOT_INITIALIZED = -32002
+ERROR_REQUEST_CANCELLED = -32800
+
+
 class ProtocolError(Exception):
     """Malformed LSP frame (bad header, bad length, unreadable JSON)."""
 

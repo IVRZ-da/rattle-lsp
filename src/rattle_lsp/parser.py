@@ -32,6 +32,13 @@ def get_parser() -> Any:
     return Parser(get_language())
 
 
-def parse_bytes(source: bytes) -> Any:
-    """Parse UTF-8 source bytes and return a tree-sitter Tree."""
-    return get_parser().parse(source)
+def parse_bytes(source: bytes, old_tree: Any = None) -> Any:
+    """Parse UTF-8 source bytes and return a tree-sitter Tree.
+
+    When *old_tree* is given (after ``tree.edit(...)``) tree-sitter reuses the
+    unchanged subtrees of the previous parse.
+    """
+    parser = get_parser()
+    if old_tree is not None:
+        return parser.parse(source, old_tree)
+    return parser.parse(source)
