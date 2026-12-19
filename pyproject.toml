@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rattle-lsp"
+version = "0.1.0"
+description = "Tree-sitter based Language Server for Rattle (.rt)"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "Johannes Lettner" }]
+keywords = ["rattle", "lsp", "language-server", "tree-sitter"]
+dependencies = [
+    "tree-sitter>=0.22,<0.27",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+rattle-lsp = "rattle_lsp.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
