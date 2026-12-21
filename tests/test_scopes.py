@@ -137,6 +137,18 @@ def test_for_value_expression_outside_loop_binding() -> None:
     assert resolved is not None and resolved.kind == "param"
 
 
+def test_let_chain_bindings_in_condition() -> None:
+    # tree-sitter-rattle >= 0.1.7 parses `let` in conditions as let_expression
+    # nodes inside binary_expression chains; both patterns must be visible in
+    # the consequence block.
+    source = (
+        "fn f(x: Opt, y: Opt) { if let Some(a) = x && let Some(b) = y { a + b } }\n"
+    )
+    assert _resolve(source, "a", "a + b") is not None
+    assert _resolve(source, "b", "+ b", 2) is not None
+    assert _resolve(source, "a", "x &&") is None
+
+
 def test_match_arm_bindings_are_per_arm() -> None:
     source = "fn f(x: Opt) { match x { Some(val) => val, None => val, other => other } }\n"
     root, data = _tree(source)

@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.2
+
+- Kompatibilitaet mit tree-sitter-rattle 0.1.7: `let` in Bedingungen ist jetzt
+  `let_expression` (Rattles expression-`let`) statt `let_condition`/`let_chain`;
+  `scopes.py` sammelt beide Node-Typen, damit `if let`/`while let` und
+  `&&`-Ketten weiter lokale Bindungen aufloesen.
+- Test `test_missing_semicolon_is_named` nutzt ein const-Item als Beispiel
+  (`let ... = ...` am Blockende ist in 0.1.7 eine gueltige let_expression).
+
 ## 0.1.1
 
 - Scope-aware lokale Navigation: neues Modul `scopes.py` loest Parameter,

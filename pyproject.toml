@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "rattle-lsp"
-version = "0.1.1"
+version = "0.1.2"
 description = "Tree-sitter based Language Server for Rattle (.rt)"
 readme = "README.md"
 requires-python = ">=3.10"

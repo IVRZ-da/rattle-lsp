@@ -26,7 +26,7 @@ Manual:
     uv pip install --python ~/.local/share/rattle-lsp/venv/bin/python3 \
         tree-sitter==0.26.1 \
         /path/to/tree_sitter_rattle-0.1.6-*.whl \
-        dist/rattle_lsp-0.1.1-py3-none-any.whl
+        dist/rattle_lsp-0.1.2-py3-none-any.whl
 
 ## Usage
 

@@ -147,14 +147,19 @@ def _add_bindings(
 
 
 def _collect_let_conditions(condition: Any) -> List[Tuple[Any, int]]:
-    """All ``let_condition`` (pattern, end_byte) pairs in an if/while condition."""
+    """All ``let_condition``/``let_expression`` (pattern, end_byte) pairs in a condition.
+
+    tree-sitter-rattle >= 0.1.7 has a single let form: ``let PAT = EXPR`` is a
+    ``let_expression`` node (Rattle's own parser; also inside ``&&`` chains).
+    Older grammars used ``let_condition``/``let_chain``.
+    """
     found: List[Tuple[Any, int]] = []
     if condition is None:
         return found
     stack = [condition]
     while stack:
         node = stack.pop()
-        if node.type == "let_condition":
+        if node.type in ("let_condition", "let_expression"):
             pattern = node.child_by_field_name("pattern")
             if pattern is not None:
                 found.append((pattern, node.end_byte))

@@ -25,7 +25,9 @@ def _positions(source: str, needle: str) -> Dict[str, int]:
 
 
 def test_missing_semicolon_is_named():
-    diags = _diags("fn f() -> u8 { let x = 1 }\n", include_hints=False)
+    # `let X = 1` at block tail is a let_expression in tree-sitter-rattle
+    # >= 0.1.7 (Rattle's expression `let`), so use a const item here.
+    diags = _diags("fn f() -> u8 { const X: u8 = 1 }\n", include_hints=False)
     assert diags
     assert any("syntax error: expected ';'" == d["message"] for d in diags)
     assert all(d["severity"] == 1 and d["code"] == "syntax" for d in diags)
